@@ -1,0 +1,62 @@
+#!/usr/bin/env zsh
+# git rdifftool [difftool options] [diff args]
+#
+# `git difftool --dir-diff`, but renamed files are lined up for the tool rather
+# than showing up as deleted/added.  Uses whatever tool git difftool would
+# normally use (diff.tool, -t, -g, -x); no extra tool definitions are needed.
+# Requires dirdiff-apply-renames next to this script or on PATH.
+#
+# The way this script works is that it first queries Git for the list of
+# renamed files, and stores that information. It then wraps the underlying
+# difftool with the script dirdiff-apply-renames and calls difftool. When the
+# wrapped script is called it renames the files in the source directory to
+# match the dest one before passing over.
+emulate -R zsh
+
+self=${0:A}
+shim=${self:h}/dirdiff-apply-renames
+[[ -x $shim ]] || shim==dirdiff-apply-renames || exit 1
+
+# --- Stage 2: git difftool calls us back with the two temp directories ------
+if [[ -n ${RDIFFTOOL_STAGE2-} ]]; then
+  unset RDIFFTOOL_STAGE2 GIT_DIFFTOOL_EXTCMD
+  if [[ -n ${RDIFFTOOL_EXTCMD-} ]]; then
+    # The user's own --extcmd, run through the shell with both dirs appended.
+    exec $shim sh -c "$RDIFFTOOL_EXTCMD \"\$@\"" sh "$@"
+  fi
+  # Otherwise hand over to git's own tool launcher, which resolves the tool
+  # (GIT_DIFF_TOOL, diff.guitool, diff.tool, merge.tool, built-ins, custom
+  # difftool.<tool>.cmd) exactly as plain `git difftool -d` does.
+  export GIT_DIFFTOOL_DIRDIFF=true
+  exec $shim git difftool--helper "$@"
+fi
+
+# --- Stage 1: parse arguments, build the rename map, run git difftool -------
+typeset -a tool_opts diff_args
+while (( $# )); do
+  case $1 in
+    --) diff_args+=( "$@" ); break ;;
+    -x|--extcmd)  export RDIFFTOOL_EXTCMD=${2-}; shift; (( $# )) && shift ;;
+    -x*)          export RDIFFTOOL_EXTCMD=${1#-x}; shift ;;
+    --extcmd=*)   export RDIFFTOOL_EXTCMD=${1#*=}; shift ;;
+    -t|--tool)    export GIT_DIFF_TOOL=${2-}; shift; (( $# )) && shift ;;
+    -t*)          export GIT_DIFF_TOOL=${1#-t}; shift ;;
+    --tool=*)     export GIT_DIFF_TOOL=${1#*=}; shift ;;
+    -g|--gui)     export GIT_MERGETOOL_GUI=true; shift ;;
+    --no-gui)     export GIT_MERGETOOL_GUI=false; shift ;;
+    -d|--dir-diff|-y|--prompt|--no-prompt) shift ;;   # implied / irrelevant
+    --symlinks|--no-symlinks|--trust-exit-code|--no-trust-exit-code)
+      tool_opts+=( $1 ); shift ;;
+    *) diff_args+=( $1 ); shift ;;
+  esac
+done
+
+map=$(mktemp) || exit 1
+trap 'rm -f $map' EXIT
+git diff --name-status -z -M --diff-filter=R $diff_args > $map || exit
+
+# git allows only one of --tool/--gui/--extcmd, and in --dir-diff mode it
+# exec's --extcmd directly as a single program. So pass this script itself as
+# the extcmd and carry the real tool choice in the environment.
+GIT_DIRDIFF_RENAMES=$map RDIFFTOOL_STAGE2=1 \
+  git difftool -d $tool_opts --extcmd=$self $diff_args

@@ -1,0 +1,69 @@
+#!/usr/bin/env zsh
+#
+# dirdiff-apply-renames — make renames line up in a `git difftool --dir-diff` tool.
+#
+# Usage:  dirdiff-apply-renames <command> [args...] <left-dir> <right-dir>
+#
+# If $GIT_DIRDIFF_RENAMES names a readable file produced by
+#     git diff --name-status -z -M [-C] --diff-filter=RC ...
+# each renamed file in <left-dir> is moved to its new path (copies are
+# copied), so the wrapped tool pairs it with the file in <right-dir>.
+# Then <command> is exec'd with all arguments unchanged.
+#
+# With no map, or anything unexpected, it is a plain pass-through.
+
+emulate -R zsh
+setopt no_unset pipe_fail
+
+if (( $# < 1 )); then
+  print -u2 "usage: ${0:t} <command> [args...] <left-dir> <right-dir>"
+  exit 2
+fi
+
+apply_renames() {
+  local map=${GIT_DIRDIFF_RENAMES:-}
+  (( $# >= 3 )) || return 0
+  local left=${@[-2]}
+  [[ -n $map && -r $map && -d $left ]] || return 0
+
+  local st old new tmp dir
+  local -a stage_tmp stage_new
+  local -i n=0
+
+  # Records are: <R|C><score> NUL <old path> NUL <new path> NUL
+  # Phase 1: move/copy every source to a temporary name, so that swaps
+  # (a -> b, b -> a) and chains (a -> b, b -> c) cannot clobber each other.
+  while IFS= read -r -d $'\0' st &&
+        IFS= read -r -d $'\0' old &&
+        IFS= read -r -d $'\0' new; do
+    [[ $st == [RC]* ]] || continue
+    # Refuse paths that could escape the temp dir.
+    [[ $old == /* || $new == /* || $old == (*/|)..(/*|) || $new == (*/|)..(/*|) ]] && continue
+    [[ -e $left/$old || -L $left/$old ]] || continue
+
+    tmp=$left/.dirdiff-rename.$$.$(( ++n ))
+    if [[ $st == C* ]]; then
+      cp -pP -- $left/$old $tmp || continue
+    else
+      mv -- $left/$old $tmp || continue
+      # Remove directories the move left empty (stops at the first non-empty one).
+      dir=${old:h}
+      while [[ $dir != . ]] && rmdir -- $left/$dir 2>/dev/null; do
+        dir=${dir:h}
+      done
+    fi
+    stage_tmp+=( $tmp )
+    stage_new+=( $new )
+  done < $map
+
+  # Phase 2: put everything at its new path.
+  local -i i
+  for (( i = 1; i <= $#stage_tmp; i++ )); do
+    new=$left/$stage_new[i]
+    mkdir -p -- ${new:h} && mv -f -- $stage_tmp[i] $new
+  done
+  return 0
+}
+
+apply_renames "$@"
+exec "$@"
